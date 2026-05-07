@@ -1090,6 +1090,58 @@ local function ForEachAura(button, filter, func)
     ForEachAuraHelper(button, func, GetAuraSlots(button.states.displayedUnit, filter))
 end
 
+local playerDispelFallbackOrder = {"Magic", "Curse", "Disease", "Poison", "Bleed"}
+
+local function GetReadableDispelName(auraInfo)
+    local dispelName = auraInfo.dispelName
+    if dispelName and F.IsValueNonSecret(dispelName) then
+        return dispelName
+    end
+    return ""
+end
+
+local function GetFallbackPlayerDispelType()
+    for _, dispelType in ipairs(playerDispelFallbackOrder) do
+        if I.CanDispel(dispelType) then
+            return dispelType
+        end
+    end
+end
+
+local function CachePlayerDispellableAura(button, auraInfo)
+    if not auraInfo.auraInstanceID then return end
+
+    local dispelName = GetReadableDispelName(auraInfo)
+    if dispelName ~= "" then
+        button._debuffs_player_dispellable[auraInfo.auraInstanceID] = dispelName
+    else
+        -- Midnight: the C-side RAID_PLAYER_DISPELLABLE filter can still identify
+        -- auras the player can dispel even when dispelName itself is secret.
+        button._debuffs_player_dispellable[auraInfo.auraInstanceID] = true
+    end
+end
+
+local function UpdatePlayerDispellableDebuffs(self)
+    wipe(self._debuffs_player_dispellable)
+    if not Cell.isMidnight then return end
+
+    ForEachAura(self, "HARMFUL|RAID_PLAYER_DISPELLABLE", CachePlayerDispellableAura)
+end
+
+local function ResolveDebuffType(self, auraInfo)
+    local debuffType = I.CheckDebuffType(GetReadableDispelName(auraInfo), auraInfo.spellId)
+    if debuffType ~= "" then return debuffType end
+
+    local playerDispellable = self._debuffs_player_dispellable[auraInfo.auraInstanceID]
+    if type(playerDispellable) == "string" then
+        return playerDispellable
+    elseif playerDispellable then
+        return GetFallbackPlayerDispelType() or ""
+    end
+
+    return ""
+end
+
 -------------------------------------------------
 -- ForEachAuraCache
 -------------------------------------------------
@@ -1172,8 +1224,7 @@ local function HandleDebuff(self, auraInfo)
     -- SetTexture() accepts secret numbers, so this works as-is
     local icon = auraInfo.icon
     local count = auraInfo.applications
-    -- Midnight 12.0.0+: dispelName may be secret (truthy, so `or ""` won't help); sanitize it
-    local debuffType = (auraInfo.dispelName and (not issecretvalue or not issecretvalue(auraInfo.dispelName))) and auraInfo.dispelName or ""
+    local debuffType = ResolveDebuffType(self, auraInfo)
     local expirationTime = auraInfo.expirationTime or 0
     local duration = auraInfo.duration
     -- Midnight 12.0.0+: expirationTime and duration may be secret even when spellId is not.
@@ -1190,10 +1241,6 @@ local function HandleDebuff(self, auraInfo)
     -- local attribute = auraInfo.points[1] -- UnitAura:arg16
 
     auraInfo.refreshing = false
-
-    -- check Bleed
-    -- On Midnight in restricted context, spellId may be secret; I.CheckDebuffType guards internally
-    debuffType = I.CheckDebuffType(debuffType, spellId)
 
     if duration then
         UpdateAuraRefreshState(auraInfo)
@@ -1290,6 +1337,7 @@ local function UnitButton_UpdateDebuffs(self, isFullUpdate)
     local unit = self.states.displayedUnit
 
     ResetDebuffVars(self)
+    UpdatePlayerDispellableDebuffs(self)
     I.ResetCustomIndicators(self, "debuff")
 
     if isFullUpdate then
@@ -1341,7 +1389,7 @@ local function UnitButton_UpdateDebuffs(self, isFullUpdate)
                     self.indicators.raidDebuffs[i]:SetCooldown(
                         rdStart,
                         rdDur,
-                        (auraInfo.dispelName and (not issecretvalue or not issecretvalue(auraInfo.dispelName))) and auraInfo.dispelName or "",
+                        ResolveDebuffType(self, auraInfo),
                         auraInfo.icon,
                         auraInfo.applications,
                         auraInfo.refreshing,
@@ -1416,7 +1464,7 @@ local function UnitButton_UpdateDebuffs(self, isFullUpdate)
                     bStart = 0
                     bDur = 0
                 end
-                self.indicators.debuffs[startIndex]:SetCooldown(bStart, bDur, (auraInfo.dispelName and (not issecretvalue or not issecretvalue(auraInfo.dispelName))) and auraInfo.dispelName or "", auraInfo.icon, auraInfo.applications, auraInfo.refreshing, true)
+                self.indicators.debuffs[startIndex]:SetCooldown(bStart, bDur, ResolveDebuffType(self, auraInfo), auraInfo.icon, auraInfo.applications, auraInfo.refreshing, true)
                 self.indicators.debuffs[startIndex].auraInstanceID = auraInstanceID -- NOTE: for tooltip
                 self.indicators.debuffs[startIndex].spellId = auraInfo.spellId -- NOTE: for blacklist
                 startIndex = startIndex + 1
@@ -1437,7 +1485,7 @@ local function UnitButton_UpdateDebuffs(self, isFullUpdate)
                     nStart = 0
                     nDur = 0
                 end
-                self.indicators.debuffs[startIndex]:SetCooldown(nStart, nDur, (auraInfo.dispelName and (not issecretvalue or not issecretvalue(auraInfo.dispelName))) and auraInfo.dispelName or "", auraInfo.icon, auraInfo.applications, auraInfo.refreshing)
+                self.indicators.debuffs[startIndex]:SetCooldown(nStart, nDur, ResolveDebuffType(self, auraInfo), auraInfo.icon, auraInfo.applications, auraInfo.refreshing)
                 self.indicators.debuffs[startIndex].auraInstanceID = auraInstanceID -- NOTE: for tooltip
                 self.indicators.debuffs[startIndex].spellId = auraInfo.spellId -- NOTE: for blacklist
                 startIndex = startIndex + 1
@@ -1644,6 +1692,7 @@ local function InitAuraTables(self)
     self._debuffs_normal = {} -- [auraInstanceID] = refreshing
     self._debuffs_big = {} -- [auraInstanceID] = refreshing
     self._debuffs_dispel = {} -- [debuffType] = true/false
+    self._debuffs_player_dispellable = {} -- [auraInstanceID] = debuffType/true
     self._debuffs_raid = {} -- {id1, id2, ...}
     self._debuffs_glow_current = {}
 end
@@ -1657,6 +1706,7 @@ local function ResetAuraTables(self)
     wipe(self._debuffs_normal)
     wipe(self._debuffs_big)
     wipe(self._debuffs_dispel)
+    wipe(self._debuffs_player_dispellable)
     wipe(self._debuffs_raid)
 
     -- raid debuffs glow
